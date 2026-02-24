@@ -1,0 +1,181 @@
+-- | Canton Options Market — Options Module
+-- Call/Put option contracts with collateral locking, exercise, and expiry.
+-- Demonstrates: Propose/Accept, Locking, Time constraints, Multi-party agreements.
+--
+-- Workflow:
+--   1. Writer locks collateral (bonds for calls, USDC for puts)
+--   2. Writer proposes option to buyer via OptionProposal
+--   3. Buyer accepts → OptionContract created (3-party: exchange, writer, buyer)
+--   4a. Buyer exercises before expiry → collateral delivered to buyer
+--   4b. Writer expires after expiry → collateral returned to writer
+
+module Options where
+
+import Token
+import Bond
+
+-- =============================================================================
+-- OPTION TYPES
+-- =============================================================================
+
+-- | Option direction
+data OptionType = Call | Put
+  deriving (Eq, Show)
+
+-- | Option terms — full specification of the option contract
+data OptionTerms = OptionTerms
+  with
+    optionType    : OptionType  -- Call or Put
+    underlying    : Text        -- e.g. "TBOND" or "US912828Z87"
+    strikePrice   : Decimal     -- Strike price per unit
+    quantity      : Decimal     -- Number of units
+    premium       : Decimal     -- Premium to be paid by buyer
+    expiryTime    : Time        -- When the option expires
+  deriving (Eq, Show)
+
+-- =============================================================================
+-- OPTION PROPOSAL (Propose/Accept)
+-- =============================================================================
+
+-- | Option proposal from writer to buyer.
+-- The writer has already locked collateral before creating this proposal.
+-- Exchange is included as signatory to facilitate settlement.
+template OptionProposal
+  with
+    exchange    : Party
+    writer      : Party          -- option seller (market maker)
+    buyer       : Party          -- option buyer (trader)
+    terms       : OptionTerms
+    -- Collateral references (either bond or token, depending on call/put)
+    bondCollateralCid  : Optional (ContractId LockedBond)   -- For calls
+    tokenCollateralCid : Optional (ContractId LockedToken)  -- For puts
+  where
+    signatory exchange, writer
+    observer  buyer
+
+    -- | Buyer accepts → live option contract
+    choice AcceptOption : ContractId OptionContract
+      controller buyer
+      do
+        create OptionContract with
+          exchange
+          writer
+          buyer
+          terms
+          bondCollateralCid
+          tokenCollateralCid
+
+    -- | Buyer rejects
+    choice RejectOption : ()
+      controller buyer
+      do pure ()
+
+    -- | Writer withdraws (must also handle collateral release separately)
+    choice WithdrawOption : ()
+      controller writer
+      do pure ()
+
+-- =============================================================================
+-- OPTION CONTRACT (Live Option)
+-- =============================================================================
+
+-- | Live option contract — the core multi-party agreement.
+-- 3-party signatory: exchange + writer + buyer.
+-- This gives us authority to settle atomically.
+template OptionContract
+  with
+    exchange    : Party
+    writer      : Party
+    buyer       : Party
+    terms       : OptionTerms
+    bondCollateralCid  : Optional (ContractId LockedBond)
+    tokenCollateralCid : Optional (ContractId LockedToken)
+  where
+    signatory exchange, writer, buyer
+
+    -- | Exercise the option (CALL: buyer gets bonds, writer gets strike payment)
+    -- The buyer must provide their payment token to complete the DvP.
+    choice ExerciseCall : (ContractId TreasuryBond, ContractId Token)
+      with
+        paymentCid : ContractId Token  -- Buyer's USDC payment (strikePrice × qty)
+      controller buyer
+      do
+        -- 1. Validate this is a call option
+        assertMsg "Can only exercise a Call option" (terms.optionType == Call)
+
+        -- 2. Validate not expired
+        now <- getTime
+        assertMsg "Option has expired" (now < terms.expiryTime)
+
+        -- 3. Validate payment amount
+        payment <- fetch paymentCid
+        let requiredPayment = terms.strikePrice * terms.quantity
+        assertMsg ("Payment must be at least " <> show requiredPayment)
+          (payment.amount >= requiredPayment)
+
+        -- 4. Get bond collateral
+        let collCid = case bondCollateralCid of
+              Some cid -> cid
+              None -> error "No bond collateral for call option"
+
+        -- 5. ATOMIC DvP SETTLEMENT:
+        --    a) Deliver bonds to buyer (from collateral)
+        bondCid <- exercise collCid ClaimBond
+
+        --    b) Deliver payment to writer
+        paymentToWriter <- exercise paymentCid Transfer with newOwner = writer
+
+        pure (bondCid, paymentToWriter)
+
+    -- | Exercise a PUT option (buyer delivers bonds, gets strike payment from collateral)
+    choice ExercisePut : (ContractId Token, ContractId TreasuryBond)
+      with
+        bondDeliveryCid : ContractId TreasuryBond  -- Buyer's bonds to deliver
+      controller buyer
+      do
+        -- 1. Validate this is a put option
+        assertMsg "Can only exercise a Put option" (terms.optionType == Put)
+
+        -- 2. Validate not expired
+        now <- getTime
+        assertMsg "Option has expired" (now < terms.expiryTime)
+
+        -- 3. Validate bond delivery quantity
+        delivery <- fetch bondDeliveryCid
+        assertMsg ("Must deliver at least " <> show terms.quantity <> " bonds")
+          (delivery.quantity >= terms.quantity)
+
+        -- 4. Get token collateral (USDC)
+        let collCid = case tokenCollateralCid of
+              Some cid -> cid
+              None -> error "No token collateral for put option"
+
+        -- 5. ATOMIC DvP SETTLEMENT:
+        --    a) Deliver strike payment to buyer (from collateral)
+        cashCid <- exercise collCid Claim
+
+        --    b) Deliver bonds to writer
+        bondToWriter <- exercise bondDeliveryCid TransferBond with newOwner = writer
+
+        pure (cashCid, bondToWriter)
+
+    -- | Expire option (writer reclaims collateral after expiry)
+    choice ExpireOption : ()
+      controller writer
+      do
+        -- Validate past expiry
+        now <- getTime
+        assertMsg "Option has not expired yet" (now >= terms.expiryTime)
+
+        -- Release collateral back to writer
+        case bondCollateralCid of
+          Some cid -> do
+            exercise cid ReleaseBond
+            pure ()
+          None -> pure ()
+
+        case tokenCollateralCid of
+          Some cid -> do
+            exercise cid Release
+            pure ()
+          None -> pure ()

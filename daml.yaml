@@ -1,0 +1,12 @@
+# Canton Options Market POC
+# SDK 3.4.11 — Single DAR, modular source modules
+
+sdk-version: 3.4.11
+name: canton-options-market
+source: daml
+init-script: Test.Main:setup
+version: 0.0.1
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script

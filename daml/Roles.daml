@@ -1,0 +1,144 @@
+-- | Canton Options Market — Roles Module
+-- Role-based access control with Propose/Accept onboarding.
+-- Demonstrates the Authorization & Delegation pattern.
+--
+-- Parties must be licensed before they can write or trade options.
+-- The Exchange operator proposes licenses; participants accept.
+
+module Roles where
+
+-- =============================================================================
+-- EXCHANGE OPERATOR
+-- =============================================================================
+
+-- | Exchange operator role — the trusted party that runs the options exchange.
+-- Has authority to onboard market makers and traders.
+template ExchangeRole
+  with
+    exchange : Party
+  where
+    signatory exchange
+
+    -- | Propose a market maker license
+    nonconsuming choice ProposeMarketMaker : ContractId MarketMakerProposal
+      with
+        candidate : Party
+        maxOpenPositions : Int  -- Risk limit: max concurrent option positions
+      controller exchange
+      do
+        create MarketMakerProposal with
+          exchange
+          candidate
+          maxOpenPositions
+
+    -- | Propose a trader license
+    nonconsuming choice ProposeTrader : ContractId TraderProposal
+      with
+        candidate : Party
+      controller exchange
+      do
+        create TraderProposal with
+          exchange
+          candidate
+
+-- =============================================================================
+-- MARKET MAKER (Propose/Accept Onboarding)
+-- =============================================================================
+
+-- | Proposal from exchange to a market maker candidate
+template MarketMakerProposal
+  with
+    exchange         : Party
+    candidate        : Party
+    maxOpenPositions : Int
+  where
+    signatory exchange
+    observer  candidate
+
+    -- | Candidate accepts → becomes a licensed market maker
+    choice AcceptMarketMaker : ContractId MarketMakerLicense
+      controller candidate
+      do
+        create MarketMakerLicense with
+          exchange
+          marketMaker = candidate
+          maxOpenPositions
+
+    -- | Candidate rejects the proposal
+    choice RejectMarketMaker : ()
+      controller candidate
+      do pure ()
+
+    -- | Exchange withdraws the proposal
+    choice WithdrawMMProposal : ()
+      controller exchange
+      do pure ()
+
+-- | Licensed market maker — can write options on the exchange.
+-- Multi-party signatory: exchange AND marketMaker both must agree.
+template MarketMakerLicense
+  with
+    exchange         : Party
+    marketMaker      : Party
+    maxOpenPositions : Int
+  where
+    signatory exchange, marketMaker
+
+    -- | Revoke license (by exchange, e.g., compliance issue)
+    choice RevokeMMLicense : ()
+      controller exchange
+      do pure ()
+
+    -- | Market maker voluntarily surrenders license
+    choice SurrenderMMLicense : ()
+      controller marketMaker
+      do pure ()
+
+-- =============================================================================
+-- TRADER (Propose/Accept Onboarding)
+-- =============================================================================
+
+-- | Proposal from exchange to a trader candidate
+template TraderProposal
+  with
+    exchange  : Party
+    candidate : Party
+  where
+    signatory exchange
+    observer  candidate
+
+    -- | Candidate accepts → becomes a licensed trader
+    choice AcceptTrader : ContractId TraderLicense
+      controller candidate
+      do
+        create TraderLicense with
+          exchange
+          trader = candidate
+
+    -- | Candidate rejects
+    choice RejectTrader : ()
+      controller candidate
+      do pure ()
+
+    -- | Exchange withdraws
+    choice WithdrawTraderProposal : ()
+      controller exchange
+      do pure ()
+
+-- | Licensed trader — can buy and exercise options on the exchange.
+template TraderLicense
+  with
+    exchange : Party
+    trader   : Party
+  where
+    signatory exchange, trader
+
+    -- | Revoke license
+    choice RevokeTraderLicense : ()
+      controller exchange
+      do pure ()
+
+    -- | Trader voluntarily surrenders
+    choice SurrenderTraderLicense : ()
+      controller trader
+      do pure ()

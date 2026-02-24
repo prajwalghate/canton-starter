@@ -1,0 +1,174 @@
+-- | Canton Options Market — Fungible Token Module
+-- CIP-0056 inspired fungible token with mint, transfer, split, lock/unlock.
+-- Standalone POC (no Splice dependencies).
+--
+-- Authority model:
+--   signatory issuer  — issuer controls token existence
+--   observer  owner   — owner can see and exercise choices on their holdings
+--
+-- This mirrors the CIP56Holding pattern from the Canton Token Standard.
+
+module Token where
+
+-- =============================================================================
+-- METADATA
+-- =============================================================================
+
+-- | Token metadata (symbol, name, decimals)
+data TokenMeta = TokenMeta
+  with
+    name     : Text
+    symbol   : Text
+    decimals : Int
+  deriving (Eq, Show)
+
+-- =============================================================================
+-- TOKEN MANAGER (Issuer Role)
+-- =============================================================================
+
+-- | Token issuer role — allows minting and burning.
+-- Nonconsuming choices so the manager can be reused across multiple operations.
+template TokenManager
+  with
+    issuer : Party
+    meta   : TokenMeta
+  where
+    signatory issuer
+
+    -- | Mint tokens to a recipient
+    nonconsuming choice Mint : ContractId Token
+      with
+        to     : Party
+        amount : Decimal
+      controller issuer
+      do
+        assertMsg "Mint amount must be positive" (amount > 0.0)
+        create Token with
+          issuer
+          owner = to
+          amount
+          meta
+
+    -- | Burn tokens (archive a holding, return remainder if partial)
+    nonconsuming choice Burn : Optional (ContractId Token)
+      with
+        holdingCid : ContractId Token
+        burnAmount : Decimal
+      controller issuer
+      do
+        holding <- fetch holdingCid
+        assertMsg "Issuer mismatch" (holding.issuer == issuer)
+        assertMsg "Burn amount must be positive" (burnAmount > 0.0)
+        assertMsg "Insufficient balance to burn" (holding.amount >= burnAmount)
+        archive holdingCid
+        if holding.amount > burnAmount
+          then do
+            cid <- create holding with amount = holding.amount - burnAmount
+            pure (Some cid)
+          else pure None
+
+-- =============================================================================
+-- FUNGIBLE TOKEN (Holding)
+-- =============================================================================
+
+-- | Fungible token holding.
+-- Represents ownership of a quantity of tokens.
+template Token
+  with
+    issuer : Party
+    owner  : Party
+    amount : Decimal
+    meta   : TokenMeta
+  where
+    signatory issuer
+    observer  owner
+
+    ensure amount > 0.0
+
+    -- | Transfer entire holding to a new owner
+    choice Transfer : ContractId Token
+      with
+        newOwner : Party
+      controller owner
+      do
+        create this with owner = newOwner
+
+    -- | Split holding into two parts
+    choice Split : (ContractId Token, ContractId Token)
+      with
+        splitAmount : Decimal
+      controller owner
+      do
+        assertMsg "Split amount must be positive" (splitAmount > 0.0)
+        assertMsg "Split amount must be less than total" (splitAmount < amount)
+        part1 <- create this with amount = splitAmount
+        part2 <- create this with amount = amount - splitAmount
+        pure (part1, part2)
+
+    -- | Lock tokens for a beneficiary (collateral, escrow, or settlement)
+    -- Consumes this holding and creates a LockedToken.
+    choice LockToken : (ContractId LockedToken, Optional (ContractId Token))
+      with
+        locker      : Party
+        beneficiary : Party
+        lockAmount  : Decimal
+      controller owner
+      do
+        assertMsg "Lock amount must be positive" (lockAmount > 0.0)
+        assertMsg "Insufficient balance to lock" (lockAmount <= amount)
+
+        lockedCid <- create LockedToken with
+          issuer
+          owner
+          beneficiary
+          locker
+          amount = lockAmount
+          meta
+
+        changeCid <- if amount > lockAmount
+          then do
+            cid <- create this with amount = amount - lockAmount
+            pure (Some cid)
+          else pure None
+
+        pure (lockedCid, changeCid)
+
+-- =============================================================================
+-- LOCKED TOKEN (Collateral / Escrow)
+-- =============================================================================
+
+-- | Locked token — funds frozen until released or claimed.
+-- Used for collateral (options), escrow, and DvP settlement.
+template LockedToken
+  with
+    issuer      : Party
+    owner       : Party   -- original owner who locked
+    beneficiary : Party   -- who can claim
+    locker      : Party   -- who controls release (e.g. exchange)
+    amount      : Decimal
+    meta        : TokenMeta
+  where
+    signatory issuer, owner
+    observer  beneficiary, locker
+
+    ensure amount > 0.0
+
+    -- | Release back to original owner (e.g. option expires worthless)
+    choice Release : ContractId Token
+      controller locker
+      do
+        create Token with
+          issuer
+          owner
+          amount
+          meta
+
+    -- | Claim by beneficiary (e.g. option exercised, DvP settlement)
+    choice Claim : ContractId Token
+      controller beneficiary
+      do
+        create Token with
+          issuer
+          owner = beneficiary
+          amount
+          meta

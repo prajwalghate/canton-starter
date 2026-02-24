@@ -1,0 +1,156 @@
+-- | Canton Options Market — RWA Treasury Bond Module
+-- Tokenized Treasury Bond with full financial metadata (CUSIP, ISIN, coupon, maturity).
+-- Demonstrates RWA tokenization on Canton with Propose/Accept issuance.
+
+module Bond where
+
+-- =============================================================================
+-- BOND METADATA
+-- =============================================================================
+
+-- | Treasury Bond details — RWA financial instrument metadata
+data BondInfo = BondInfo
+  with
+    cusip       : Text       -- CUSIP identifier (e.g. "912828Z87")
+    isin        : Text       -- ISIN (e.g. "US912828Z871")
+    name        : Text       -- e.g. "US Treasury 2Y Note"
+    couponRate  : Decimal    -- Annual coupon (e.g. 0.045 = 4.5%)
+    faceValue   : Decimal    -- Face value per unit (e.g. 1000.0)
+    maturityDate : Time      -- Bond maturity date
+    issuingEntity : Text     -- e.g. "US Department of the Treasury"
+  deriving (Eq, Show)
+
+-- =============================================================================
+-- BOND TOKEN (RWA Holding)
+-- =============================================================================
+
+-- | Tokenized Treasury Bond holding.
+-- Each contract represents ownership of `quantity` units of the bond.
+template TreasuryBond
+  with
+    issuer   : Party      -- Token issuer (custodian/exchange)
+    owner    : Party      -- Current holder
+    quantity : Decimal    -- Number of bond units (e.g. 10.0)
+    bondInfo : BondInfo   -- Full RWA metadata
+  where
+    signatory issuer
+    observer  owner
+
+    ensure quantity > 0.0
+
+    -- | Transfer bond to a new owner
+    choice TransferBond : ContractId TreasuryBond
+      with
+        newOwner : Party
+      controller owner
+      do
+        create this with owner = newOwner
+
+    -- | Split bond holding
+    choice SplitBond : (ContractId TreasuryBond, ContractId TreasuryBond)
+      with
+        splitQty : Decimal
+      controller owner
+      do
+        assertMsg "Split quantity must be positive" (splitQty > 0.0)
+        assertMsg "Split quantity must be less than total" (splitQty < quantity)
+        part1 <- create this with quantity = splitQty
+        part2 <- create this with quantity = quantity - splitQty
+        pure (part1, part2)
+
+    -- | Lock bond as collateral (e.g. for covered call writing)
+    choice LockBond : (ContractId LockedBond, Optional (ContractId TreasuryBond))
+      with
+        locker      : Party
+        beneficiary : Party
+        lockQty     : Decimal
+      controller owner
+      do
+        assertMsg "Lock quantity must be positive" (lockQty > 0.0)
+        assertMsg "Insufficient bonds to lock" (lockQty <= quantity)
+
+        lockedCid <- create LockedBond with
+          issuer
+          owner
+          beneficiary
+          locker
+          quantity = lockQty
+          bondInfo
+
+        changeCid <- if quantity > lockQty
+          then do
+            cid <- create this with quantity = quantity - lockQty
+            pure (Some cid)
+          else pure None
+
+        pure (lockedCid, changeCid)
+
+-- =============================================================================
+-- LOCKED BOND (Collateral for Options)
+-- =============================================================================
+
+-- | Locked bond — collateral for option writing or settlement.
+template LockedBond
+  with
+    issuer      : Party
+    owner       : Party     -- original owner (option writer)
+    beneficiary : Party     -- who can claim (option buyer on exercise)
+    locker      : Party     -- who controls release (exchange)
+    quantity    : Decimal
+    bondInfo    : BondInfo
+  where
+    signatory issuer, owner
+    observer  beneficiary, locker
+
+    ensure quantity > 0.0
+
+    -- | Release back to original owner (option expires worthless)
+    choice ReleaseBond : ContractId TreasuryBond
+      controller locker
+      do
+        create TreasuryBond with
+          issuer
+          owner
+          quantity
+          bondInfo
+
+    -- | Deliver to beneficiary (option exercised)
+    choice ClaimBond : ContractId TreasuryBond
+      controller beneficiary
+      do
+        create TreasuryBond with
+          issuer
+          owner = beneficiary
+          quantity
+          bondInfo
+
+-- =============================================================================
+-- BOND ISSUANCE (Propose/Accept Pattern)
+-- =============================================================================
+
+-- | Proposal to issue tokenized bonds to a recipient.
+-- Issuer proposes, recipient accepts — demonstrating Propose/Accept.
+template BondIssuanceProposal
+  with
+    issuer    : Party
+    recipient : Party
+    quantity  : Decimal
+    bondInfo  : BondInfo
+  where
+    signatory issuer
+    observer  recipient
+
+    -- | Recipient accepts the bond issuance
+    choice AcceptBondIssuance : ContractId TreasuryBond
+      controller recipient
+      do
+        create TreasuryBond with
+          issuer
+          owner = recipient
+          quantity
+          bondInfo
+
+    -- | Issuer withdraws the proposal
+    choice WithdrawBondProposal : ()
+      controller issuer
+      do pure ()

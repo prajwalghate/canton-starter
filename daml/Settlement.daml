@@ -1,0 +1,98 @@
+-- | Canton Options Market — Settlement Module (DvP)
+-- Atomic Delivery-vs-Payment settlement using Propose/Accept.
+-- Used for premium payment when buying options.
+--
+-- DvP flow:
+--   1. Proposer creates DvPProposal with their delivery token
+--   2. Counterparty accepts with their delivery token
+--   3. Tokens are atomically swapped
+--
+-- This is a generic building block; the Options module uses its own
+-- inline DvP within ExerciseCall/ExercisePut for exercise settlement.
+
+module Settlement where
+
+import Token
+
+-- =============================================================================
+-- DvP PROPOSAL (Propose/Accept)
+-- =============================================================================
+
+-- | Delivery-vs-Payment proposal.
+-- Proposer offers a token and specifies what they expect to receive.
+template DvPProposal
+  with
+    exchange     : Party
+    proposer     : Party          -- Delivers tokenCid, receives counterparty's token
+    counterparty : Party
+    deliveryCid  : ContractId Token  -- What proposer delivers
+    expectedSymbol : Text            -- What proposer expects to receive (symbol)
+    expectedAmount : Decimal         -- How much proposer expects
+  where
+    signatory exchange, proposer
+    observer  counterparty
+
+    -- | Counterparty accepts with their delivery token → atomic swap
+    choice AcceptDvP : (ContractId Token, ContractId Token)
+      with
+        counterpartyCid : ContractId Token  -- What counterparty delivers
+      controller counterparty
+      do
+        -- Validate counterparty's delivery
+        cpToken <- fetch counterpartyCid
+        assertMsg "Counterparty token symbol mismatch"
+          (cpToken.meta.symbol == expectedSymbol)
+        assertMsg "Counterparty token amount insufficient"
+          (cpToken.amount >= expectedAmount)
+
+        -- ATOMIC SWAP:
+        -- 1. Transfer proposer's token to counterparty
+        toCounterparty <- exercise deliveryCid Transfer with newOwner = counterparty
+
+        -- 2. Transfer counterparty's token to proposer
+        toProposer <- exercise counterpartyCid Transfer with newOwner = proposer
+
+        pure (toProposer, toCounterparty)
+
+    -- | Counterparty rejects
+    choice RejectDvP : ()
+      controller counterparty
+      do pure ()
+
+    -- | Proposer withdraws
+    choice WithdrawDvP : ()
+      controller proposer
+      do pure ()
+
+-- =============================================================================
+-- PREMIUM PAYMENT (Convenience template for option premium)
+-- =============================================================================
+
+-- | Premium payment — buyer pays premium to writer for an option.
+-- This is a simplified DvP where only one leg (the premium) moves.
+template PremiumPayment
+  with
+    exchange : Party
+    buyer    : Party
+    writer   : Party
+    premiumCid : ContractId Token  -- USDC premium from buyer
+    premiumAmount : Decimal
+  where
+    signatory exchange, buyer
+    observer  writer
+
+    -- | Writer accepts the premium
+    choice AcceptPremium : ContractId Token
+      controller writer
+      do
+        -- Validate premium amount
+        premium <- fetch premiumCid
+        assertMsg "Premium amount insufficient" (premium.amount >= premiumAmount)
+
+        -- Transfer premium to writer
+        exercise premiumCid Transfer with newOwner = writer
+
+    -- | Buyer withdraws (cancels the option purchase)
+    choice WithdrawPremium : ()
+      controller buyer
+      do pure ()
